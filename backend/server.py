@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Header
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Header
 from fastapi.responses import JSONResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -6,11 +6,11 @@ from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
 from pathlib import Path
-from pydantic import BaseModel, Field
-from typing import List, Optional
+from pydantic import BaseModel, Field, ConfigDict
+from typing import List, Optional, Dict
 import uuid
 from datetime import datetime, timezone, timedelta
-import httpx
+import requests
 from emergentintegrations.payments.stripe.checkout import StripeCheckout, CheckoutSessionResponse, CheckoutStatusResponse, CheckoutSessionRequest
 
 ROOT_DIR = Path(__file__).parent
@@ -25,19 +25,31 @@ db = client[os.environ['DB_NAME']]
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
 
-# ==================== MODELS ====================
+# Logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ========================
+# Pydantic Models
+# ========================
 
 class User(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     user_id: str
     email: str
     name: str
     picture: Optional[str] = None
-    created_at: datetime
+    created_at: str
 
-class SessionCreate(BaseModel):
-    session_id: str
+class UserSession(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    user_id: str
+    session_token: str
+    expires_at: str
+    created_at: str
 
 class Service(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     service_id: str
     name_ar: str
     name_en: str
@@ -55,6 +67,7 @@ class BookingCreate(BaseModel):
     notes: Optional[str] = None
 
 class Booking(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     booking_id: str
     user_id: str
     service_id: str
@@ -63,467 +76,507 @@ class Booking(BaseModel):
     address: str
     phone: str
     notes: Optional[str] = None
-    created_at: datetime
-    updated_at: datetime
+    payment_status: str = "pending"
+    created_at: str
+    updated_at: str
+
+class PaymentTransaction(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    transaction_id: str
+    booking_id: str
+    user_id: str
+    session_id: Optional[str] = None
+    amount: float
+    currency: str
+    status: str
+    payment_status: str
+    created_at: str
 
 class ReviewCreate(BaseModel):
+    booking_id: str
     rating: int
-    comment: str
+    comment: Optional[str] = None
 
 class Review(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     review_id: str
     booking_id: str
     user_id: str
     rating: int
-    comment: str
-    created_at: datetime
+    comment: Optional[str] = None
+    created_at: str
 
-class PaymentCheckoutRequest(BaseModel):
-    booking_id: str
-    host_url: str
+# ========================
+# Auth Helper
+# ========================
 
-# ==================== AUTH ENDPOINTS ====================
-
-async def get_session_token_from_request(request: Request) -> Optional[str]:
-    """Extract session token from cookie or Authorization header"""
+async def get_current_user(request: Request, authorization: Optional[str] = Header(None)) -> User:
+    # Check cookie first
     session_token = request.cookies.get("session_token")
-    if not session_token:
-        auth_header = request.headers.get("Authorization")
-        if auth_header and auth_header.startswith("Bearer "):
-            session_token = auth_header.split(" ")[1]
-    return session_token
-
-async def get_current_user(request: Request) -> User:
-    """Get current user from session token"""
-    session_token = await get_session_token_from_request(request)
-    if not session_token:
-        raise HTTPException(status_code=401, detail="Not authenticated")
     
+    # Fallback to Authorization header
+    if not session_token and authorization:
+        if authorization.startswith("Bearer "):
+            session_token = authorization.replace("Bearer ", "")
+    
+    if not session_token:
+        raise HTTPException(status_code=401, detail="غير مصرح")
+    
+    # Get session from database
     session_doc = await db.user_sessions.find_one({"session_token": session_token}, {"_id": 0})
     if not session_doc:
-        raise HTTPException(status_code=401, detail="Invalid session")
+        raise HTTPException(status_code=401, detail="جلسة غير صالحة")
     
-    expires_at = session_doc["expires_at"]
-    if isinstance(expires_at, str):
-        expires_at = datetime.fromisoformat(expires_at)
+    # Check expiry
+    expires_at = datetime.fromisoformat(session_doc["expires_at"])
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
-    
     if expires_at < datetime.now(timezone.utc):
-        raise HTTPException(status_code=401, detail="Session expired")
+        raise HTTPException(status_code=401, detail="انتهت صلاحية الجلسة")
     
+    # Get user
     user_doc = await db.users.find_one({"user_id": session_doc["user_id"]}, {"_id": 0})
     if not user_doc:
-        raise HTTPException(status_code=404, detail="User not found")
-    
-    if isinstance(user_doc["created_at"], str):
-        user_doc["created_at"] = datetime.fromisoformat(user_doc["created_at"])
+        raise HTTPException(status_code=404, detail="المستخدم غير موجود")
     
     return User(**user_doc)
 
+# ========================
+# Auth Routes
+# ========================
+
 @api_router.post("/auth/session")
-async def create_session(data: SessionCreate, response: Response):
-    """Process session_id from Google OAuth"""
-    try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.get(
-                "https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data",
-                headers={"X-Session-ID": data.session_id},
-                timeout=10.0
-            )
-            if resp.status_code != 200:
-                raise HTTPException(status_code=401, detail="Invalid session_id")
-            
-            session_data = resp.json()
-        
-        # Check if user exists
-        existing_user = await db.users.find_one({"email": session_data["email"]}, {"_id": 0})
-        
-        if existing_user:
-            user_id = existing_user["user_id"]
-            # Update user info
-            await db.users.update_one(
-                {"user_id": user_id},
-                {"$set": {
-                    "name": session_data["name"],
-                    "picture": session_data.get("picture")
-                }}
-            )
-        else:
-            # Create new user
-            user_id = f"user_{uuid.uuid4().hex[:12]}"
-            user_doc = {
-                "user_id": user_id,
-                "email": session_data["email"],
-                "name": session_data["name"],
-                "picture": session_data.get("picture"),
-                "created_at": datetime.now(timezone.utc).isoformat()
-            }
-            await db.users.insert_one(user_doc)
-        
-        # Store session
-        session_token = session_data["session_token"]
-        expires_at = datetime.now(timezone.utc) + timedelta(days=7)
-        
-        await db.user_sessions.insert_one({
-            "user_id": user_id,
-            "session_token": session_token,
-            "expires_at": expires_at.isoformat(),
-            "created_at": datetime.now(timezone.utc).isoformat()
-        })
-        
-        # Set httpOnly cookie
-        response.set_cookie(
-            key="session_token",
-            value=session_token,
-            httponly=True,
-            secure=True,
-            samesite="none",
-            max_age=7*24*60*60,
-            path="/"
-        )
-        
-        user_doc = await db.users.find_one({"user_id": user_id}, {"_id": 0})
-        if isinstance(user_doc["created_at"], str):
-            user_doc["created_at"] = datetime.fromisoformat(user_doc["created_at"])
-        
-        return User(**user_doc)
+async def create_session(request: Request):
+    body = await request.json()
+    session_id = body.get("session_id")
     
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=500, detail="Failed to authenticate")
+    if not session_id:
+        raise HTTPException(status_code=400, detail="session_id مطلوب")
+    
+    # Get session data from Emergent Auth
+    try:
+        response = requests.get(
+            "https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data",
+            headers={"X-Session-ID": session_id}
+        )
+        response.raise_for_status()
+        data = response.json()
+    except Exception as e:
+        logger.error(f"Error fetching session data: {e}")
+        raise HTTPException(status_code=400, detail="فشل في الحصول على بيانات الجلسة")
+    
+    # Generate custom user_id
+    user_id = f"user_{uuid.uuid4().hex[:12]}"
+    
+    # Check if user exists by email
+    existing_user = await db.users.find_one({"email": data["email"]}, {"_id": 0})
+    
+    if existing_user:
+        user_id = existing_user["user_id"]
+        # Update user info
+        await db.users.update_one(
+            {"user_id": user_id},
+            {"$set": {
+                "name": data["name"],
+                "picture": data.get("picture")
+            }}
+        )
+    else:
+        # Create new user
+        user_doc = {
+            "user_id": user_id,
+            "email": data["email"],
+            "name": data["name"],
+            "picture": data.get("picture"),
+            "created_at": datetime.now(timezone.utc).isoformat()
+        }
+        await db.users.insert_one(user_doc)
+    
+    # Store session
+    session_token = data["session_token"]
+    expires_at = datetime.now(timezone.utc) + timedelta(days=7)
+    session_doc = {
+        "user_id": user_id,
+        "session_token": session_token,
+        "expires_at": expires_at.isoformat(),
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.user_sessions.insert_one(session_doc)
+    
+    # Get user data
+    user_doc = await db.users.find_one({"user_id": user_id}, {"_id": 0})
+    
+    response = JSONResponse(content={"user": user_doc})
+    response.set_cookie(
+        key="session_token",
+        value=session_token,
+        httponly=True,
+        secure=True,
+        samesite="none",
+        max_age=7*24*60*60,
+        path="/"
+    )
+    
+    return response
 
 @api_router.get("/auth/me")
-async def get_me(request: Request):
-    """Get current user info"""
-    user = await get_current_user(request)
+async def get_me(request: Request, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(request, authorization)
     return user
 
 @api_router.post("/auth/logout")
-async def logout(request: Request, response: Response):
-    """Logout user"""
-    session_token = await get_session_token_from_request(request)
+async def logout(request: Request):
+    session_token = request.cookies.get("session_token")
+    
     if session_token:
         await db.user_sessions.delete_one({"session_token": session_token})
     
+    response = JSONResponse(content={"message": "تم تسجيل الخروج بنجاح"})
     response.delete_cookie(key="session_token", path="/")
-    return {"message": "Logged out"}
+    return response
 
-# ==================== SERVICES ENDPOINTS ====================
+# ========================
+# Services Routes
+# ========================
 
 @api_router.get("/services", response_model=List[Service])
 async def get_services():
-    """Get all services"""
     services = await db.services.find({}, {"_id": 0}).to_list(100)
     return services
 
 @api_router.get("/services/{service_id}", response_model=Service)
 async def get_service(service_id: str):
-    """Get service by ID"""
     service = await db.services.find_one({"service_id": service_id}, {"_id": 0})
     if not service:
-        raise HTTPException(status_code=404, detail="Service not found")
+        raise HTTPException(status_code=404, detail="الخدمة غير موجودة")
     return service
 
-# ==================== BOOKINGS ENDPOINTS ====================
+# ========================
+# Bookings Routes
+# ========================
 
 @api_router.post("/bookings", response_model=Booking)
-async def create_booking(booking_data: BookingCreate, request: Request):
-    """Create a new booking"""
-    user = await get_current_user(request)
+async def create_booking(booking_data: BookingCreate, request: Request, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(request, authorization)
+    
+    # Verify service exists
+    service = await db.services.find_one({"service_id": booking_data.service_id}, {"_id": 0})
+    if not service:
+        raise HTTPException(status_code=404, detail="الخدمة غير موجودة")
     
     booking_id = f"booking_{uuid.uuid4().hex[:12]}"
-    now = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc).isoformat()
     
     booking_doc = {
         "booking_id": booking_id,
         "user_id": user.user_id,
         "service_id": booking_data.service_id,
-        "status": "pending_payment",
+        "status": "pending",
         "scheduled_date": booking_data.scheduled_date,
         "address": booking_data.address,
         "phone": booking_data.phone,
         "notes": booking_data.notes,
-        "created_at": now.isoformat(),
-        "updated_at": now.isoformat()
+        "payment_status": "pending",
+        "created_at": now,
+        "updated_at": now
     }
     
     await db.bookings.insert_one(booking_doc)
-    
-    booking_doc["created_at"] = now
-    booking_doc["updated_at"] = now
     return Booking(**booking_doc)
 
 @api_router.get("/bookings", response_model=List[Booking])
-async def get_user_bookings(request: Request):
-    """Get all bookings for current user"""
-    user = await get_current_user(request)
-    
+async def get_user_bookings(request: Request, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(request, authorization)
     bookings = await db.bookings.find({"user_id": user.user_id}, {"_id": 0}).sort("created_at", -1).to_list(100)
-    
-    for booking in bookings:
-        if isinstance(booking["created_at"], str):
-            booking["created_at"] = datetime.fromisoformat(booking["created_at"])
-        if isinstance(booking["updated_at"], str):
-            booking["updated_at"] = datetime.fromisoformat(booking["updated_at"])
-    
     return bookings
 
 @api_router.get("/bookings/{booking_id}", response_model=Booking)
-async def get_booking(booking_id: str, request: Request):
-    """Get booking by ID"""
-    user = await get_current_user(request)
-    
+async def get_booking(booking_id: str, request: Request, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(request, authorization)
     booking = await db.bookings.find_one({"booking_id": booking_id, "user_id": user.user_id}, {"_id": 0})
     if not booking:
-        raise HTTPException(status_code=404, detail="Booking not found")
-    
-    if isinstance(booking["created_at"], str):
-        booking["created_at"] = datetime.fromisoformat(booking["created_at"])
-    if isinstance(booking["updated_at"], str):
-        booking["updated_at"] = datetime.fromisoformat(booking["updated_at"])
-    
-    return Booking(**booking)
+        raise HTTPException(status_code=404, detail="الحجز غير موجود")
+    return booking
 
-# ==================== PAYMENT ENDPOINTS ====================
+# ========================
+# Payment Routes
+# ========================
 
 @api_router.post("/payments/checkout/session")
-async def create_checkout_session(payment_data: PaymentCheckoutRequest, request: Request):
-    """Create Stripe checkout session"""
-    user = await get_current_user(request)
+async def create_checkout_session(request: Request, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(request, authorization)
+    body = await request.json()
+    
+    booking_id = body.get("booking_id")
+    origin_url = body.get("origin_url")
+    
+    if not booking_id or not origin_url:
+        raise HTTPException(status_code=400, detail="booking_id و origin_url مطلوبان")
     
     # Get booking
-    booking = await db.bookings.find_one(
-        {"booking_id": payment_data.booking_id, "user_id": user.user_id},
-        {"_id": 0}
-    )
+    booking = await db.bookings.find_one({"booking_id": booking_id, "user_id": user.user_id}, {"_id": 0})
     if not booking:
-        raise HTTPException(status_code=404, detail="Booking not found")
+        raise HTTPException(status_code=404, detail="الحجز غير موجود")
     
-    # Get service
+    # Get service to get price
     service = await db.services.find_one({"service_id": booking["service_id"]}, {"_id": 0})
     if not service:
-        raise HTTPException(status_code=404, detail="Service not found")
+        raise HTTPException(status_code=404, detail="الخدمة غير موجودة")
     
-    # Initialize Stripe
-    api_key = os.environ.get("STRIPE_API_KEY")
-    webhook_url = f"{payment_data.host_url}/api/webhook/stripe"
+    amount = float(service["price"])
+    currency = "usd"
+    
+    # Build URLs
+    success_url = f"{origin_url}/payment-success?session_id={{CHECKOUT_SESSION_ID}}"
+    cancel_url = f"{origin_url}/payment-cancel"
+    
+    # Create Stripe checkout
+    api_key = os.environ.get('STRIPE_API_KEY')
+    host_url = origin_url
+    webhook_url = f"{host_url}/api/webhook/stripe"
     stripe_checkout = StripeCheckout(api_key=api_key, webhook_url=webhook_url)
     
-    # Create checkout session
-    success_url = f"{payment_data.host_url}/payment-success?session_id={{CHECKOUT_SESSION_ID}}"
-    cancel_url = f"{payment_data.host_url}/payment-cancel"
-    
     checkout_request = CheckoutSessionRequest(
-        amount=service["price"],
-        currency="usd",
+        amount=amount,
+        currency=currency,
         success_url=success_url,
         cancel_url=cancel_url,
-        metadata={
-            "booking_id": payment_data.booking_id,
-            "user_id": user.user_id,
-            "service_id": service["service_id"]
-        }
+        metadata={"booking_id": booking_id, "user_id": user.user_id}
     )
     
-    session: CheckoutSessionResponse = await stripe_checkout.create_checkout_session(checkout_request)
+    session = await stripe_checkout.create_checkout_session(checkout_request)
     
-    # Store transaction
+    # Create payment transaction
     transaction_id = f"txn_{uuid.uuid4().hex[:12]}"
-    await db.payment_transactions.insert_one({
+    transaction_doc = {
         "transaction_id": transaction_id,
-        "booking_id": payment_data.booking_id,
+        "booking_id": booking_id,
         "user_id": user.user_id,
         "session_id": session.session_id,
-        "amount": service["price"],
-        "currency": "usd",
+        "amount": amount,
+        "currency": currency,
         "status": "pending",
         "payment_status": "pending",
         "created_at": datetime.now(timezone.utc).isoformat()
-    })
+    }
+    await db.payment_transactions.insert_one(transaction_doc)
     
     return {"url": session.url, "session_id": session.session_id}
 
 @api_router.get("/payments/checkout/status/{session_id}")
-async def get_checkout_status(session_id: str, request: Request):
-    """Get checkout session status"""
-    user = await get_current_user(request)
+async def get_checkout_status(session_id: str, request: Request, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(request, authorization)
     
-    # Check transaction
-    transaction = await db.payment_transactions.find_one({"session_id": session_id, "user_id": user.user_id}, {"_id": 0})
+    # Check if already processed
+    transaction = await db.payment_transactions.find_one({"session_id": session_id}, {"_id": 0})
     if not transaction:
-        raise HTTPException(status_code=404, detail="Transaction not found")
+        raise HTTPException(status_code=404, detail="معاملة غير موجودة")
     
     # If already paid, return immediately
-    if transaction.get("payment_status") == "paid":
-        return {
-            "status": "complete",
-            "payment_status": "paid",
-            "booking_id": transaction["booking_id"]
-        }
+    if transaction["payment_status"] == "paid":
+        return {"payment_status": "paid", "status": "complete"}
     
-    # Check with Stripe
-    api_key = os.environ.get("STRIPE_API_KEY")
-    webhook_url = f"{request.base_url}api/webhook/stripe"
-    stripe_checkout = StripeCheckout(api_key=api_key, webhook_url=webhook_url)
+    # Get status from Stripe
+    api_key = os.environ.get('STRIPE_API_KEY')
+    stripe_checkout = StripeCheckout(api_key=api_key, webhook_url="")
     
-    checkout_status: CheckoutStatusResponse = await stripe_checkout.get_checkout_status(session_id)
-    
-    # Update transaction only if paid and not already updated
-    if checkout_status.payment_status == "paid" and transaction.get("payment_status") != "paid":
-        await db.payment_transactions.update_one(
-            {"session_id": session_id, "payment_status": {"$ne": "paid"}},
-            {"$set": {
-                "status": checkout_status.status,
-                "payment_status": checkout_status.payment_status,
-                "updated_at": datetime.now(timezone.utc).isoformat()
-            }}
-        )
+    try:
+        checkout_status = await stripe_checkout.get_checkout_status(session_id)
         
-        # Update booking status
-        await db.bookings.update_one(
-            {"booking_id": transaction["booking_id"]},
-            {"$set": {
-                "status": "confirmed",
-                "updated_at": datetime.now(timezone.utc).isoformat()
-            }}
-        )
-    
-    return {
-        "status": checkout_status.status,
-        "payment_status": checkout_status.payment_status,
-        "booking_id": transaction["booking_id"]
-    }
+        # Update transaction only once
+        if checkout_status.payment_status == "paid" and transaction["payment_status"] != "paid":
+            await db.payment_transactions.update_one(
+                {"session_id": session_id, "payment_status": {"$ne": "paid"}},
+                {"$set": {"status": checkout_status.status, "payment_status": checkout_status.payment_status}}
+            )
+            
+            # Update booking
+            await db.bookings.update_one(
+                {"booking_id": transaction["booking_id"]},
+                {"$set": {"payment_status": "paid", "status": "confirmed", "updated_at": datetime.now(timezone.utc).isoformat()}}
+            )
+        
+        return {"payment_status": checkout_status.payment_status, "status": checkout_status.status}
+    except Exception as e:
+        logger.error(f"Error checking payment status: {e}")
+        raise HTTPException(status_code=500, detail="خطأ في التحقق من حالة الدفع")
 
 @api_router.post("/webhook/stripe")
 async def stripe_webhook(request: Request):
-    """Handle Stripe webhook"""
     body = await request.body()
     signature = request.headers.get("Stripe-Signature")
     
-    api_key = os.environ.get("STRIPE_API_KEY")
-    webhook_url = f"{request.base_url}api/webhook/stripe"
-    stripe_checkout = StripeCheckout(api_key=api_key, webhook_url=webhook_url)
+    api_key = os.environ.get('STRIPE_API_KEY')
+    stripe_checkout = StripeCheckout(api_key=api_key, webhook_url="")
     
     try:
         webhook_response = await stripe_checkout.handle_webhook(body, signature)
+        logger.info(f"Webhook event: {webhook_response.event_type}")
         
         if webhook_response.payment_status == "paid":
-            transaction = await db.payment_transactions.find_one(
-                {"session_id": webhook_response.session_id, "payment_status": {"$ne": "paid"}},
-                {"_id": 0}
+            # Update transaction
+            await db.payment_transactions.update_one(
+                {"session_id": webhook_response.session_id},
+                {"$set": {"payment_status": "paid", "status": "complete"}}
             )
             
+            # Get transaction to update booking
+            transaction = await db.payment_transactions.find_one({"session_id": webhook_response.session_id}, {"_id": 0})
             if transaction:
-                await db.payment_transactions.update_one(
-                    {"session_id": webhook_response.session_id, "payment_status": {"$ne": "paid"}},
-                    {"$set": {
-                        "status": "complete",
-                        "payment_status": "paid",
-                        "updated_at": datetime.now(timezone.utc).isoformat()
-                    }}
-                )
-                
                 await db.bookings.update_one(
                     {"booking_id": transaction["booking_id"]},
-                    {"$set": {
-                        "status": "confirmed",
-                        "updated_at": datetime.now(timezone.utc).isoformat()
-                    }}
+                    {"$set": {"payment_status": "paid", "status": "confirmed", "updated_at": datetime.now(timezone.utc).isoformat()}}
                 )
         
-        return {"received": True}
+        return {"status": "success"}
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        logger.error(f"Webhook error: {e}")
+        raise HTTPException(status_code=400, detail="خطأ في معالجة webhook")
 
-# ==================== REVIEWS ENDPOINTS ====================
+# ========================
+# Reviews Routes
+# ========================
 
-@api_router.post("/bookings/{booking_id}/reviews", response_model=Review)
-async def create_review(booking_id: str, review_data: ReviewCreate, request: Request):
-    """Create review for booking"""
-    user = await get_current_user(request)
+@api_router.post("/reviews", response_model=Review)
+async def create_review(review_data: ReviewCreate, request: Request, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(request, authorization)
     
-    # Check booking
-    booking = await db.bookings.find_one(
-        {"booking_id": booking_id, "user_id": user.user_id},
-        {"_id": 0}
-    )
+    # Verify booking exists and belongs to user
+    booking = await db.bookings.find_one({"booking_id": review_data.booking_id, "user_id": user.user_id}, {"_id": 0})
     if not booking:
-        raise HTTPException(status_code=404, detail="Booking not found")
+        raise HTTPException(status_code=404, detail="الحجز غير موجود")
     
-    if booking["status"] != "completed":
-        raise HTTPException(status_code=400, detail="Can only review completed bookings")
-    
-    # Check if review exists
-    existing = await db.reviews.find_one({"booking_id": booking_id})
-    if existing:
-        raise HTTPException(status_code=400, detail="Review already exists")
+    # Check if review already exists
+    existing_review = await db.reviews.find_one({"booking_id": review_data.booking_id})
+    if existing_review:
+        raise HTTPException(status_code=400, detail="تم إضافة تقييم لهذا الحجز مسبقاً")
     
     review_id = f"review_{uuid.uuid4().hex[:12]}"
-    now = datetime.now(timezone.utc)
-    
     review_doc = {
         "review_id": review_id,
-        "booking_id": booking_id,
+        "booking_id": review_data.booking_id,
         "user_id": user.user_id,
         "rating": review_data.rating,
         "comment": review_data.comment,
-        "created_at": now.isoformat()
+        "created_at": datetime.now(timezone.utc).isoformat()
     }
     
     await db.reviews.insert_one(review_doc)
-    
-    review_doc["created_at"] = now
     return Review(**review_doc)
 
-@api_router.get("/bookings/{booking_id}/reviews")
+@api_router.get("/bookings/{booking_id}/reviews", response_model=List[Review])
 async def get_booking_reviews(booking_id: str):
-    """Get reviews for booking"""
     reviews = await db.reviews.find({"booking_id": booking_id}, {"_id": 0}).to_list(100)
-    
-    for review in reviews:
-        if isinstance(review["created_at"], str):
-            review["created_at"] = datetime.fromisoformat(review["created_at"])
-    
     return reviews
 
-# ==================== ADMIN ENDPOINTS ====================
+# ========================
+# Admin Routes
+# ========================
 
-@api_router.get("/admin/bookings")
-async def get_all_bookings(request: Request):
-    """Get all bookings (admin)"""
-    user = await get_current_user(request)
-    
-    bookings = await db.bookings.find({}, {"_id": 0}).sort("created_at", -1).to_list(1000)
-    
-    for booking in bookings:
-        if isinstance(booking["created_at"], str):
-            booking["created_at"] = datetime.fromisoformat(booking["created_at"])
-        if isinstance(booking["updated_at"], str):
-            booking["updated_at"] = datetime.fromisoformat(booking["updated_at"])
-    
+@api_router.get("/admin/bookings", response_model=List[Booking])
+async def get_all_bookings(request: Request, authorization: Optional[str] = Header(None)):
+    # Simple admin check - in production, add proper role checking
+    user = await get_current_user(request, authorization)
+    bookings = await db.bookings.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
     return bookings
 
 @api_router.put("/admin/bookings/{booking_id}")
-async def update_booking_status(booking_id: str, status: str, request: Request):
-    """Update booking status (admin)"""
-    user = await get_current_user(request)
+async def update_booking_status(booking_id: str, request: Request, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(request, authorization)
+    body = await request.json()
+    status = body.get("status")
+    
+    if not status:
+        raise HTTPException(status_code=400, detail="status مطلوب")
     
     result = await db.bookings.update_one(
         {"booking_id": booking_id},
-        {"$set": {
-            "status": status,
-            "updated_at": datetime.now(timezone.utc).isoformat()
-        }}
+        {"$set": {"status": status, "updated_at": datetime.now(timezone.utc).isoformat()}}
     )
     
-    if result.matched_count == 0:
-        raise HTTPException(status_code=404, detail="Booking not found")
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="الحجز غير موجود")
     
-    return {"message": "Booking updated"}
+    return {"message": "تم تحديث الحالة بنجاح"}
+
+# ========================
+# Initialize Services Data
+# ========================
+
+@app.on_event("startup")
+async def initialize_services():
+    # Check if services already exist
+    count = await db.services.count_documents({})
+    if count == 0:
+        services_data = [
+            {
+                "service_id": "service_plumber",
+                "name_ar": "سباكة",
+                "name_en": "Plumbing",
+                "description_ar": "خدمات السباكة المنزلية والتجارية - إصلاح التسريبات، تركيب الأنابيب، صيانة الحمامات والمطابخ",
+                "description_en": "Home and commercial plumbing services - leak repair, pipe installation, bathroom and kitchen maintenance",
+                "price": 50.0,
+                "icon": "wrench",
+                "category": "home"
+            },
+            {
+                "service_id": "service_electrician",
+                "name_ar": "كهرباء",
+                "name_en": "Electrical",
+                "description_ar": "خدمات الكهرباء - إصلاح الأعطال، تركيب الإضاءة، صيانة الأسلاك والمفاتيح",
+                "description_en": "Electrical services - fault repair, lighting installation, wire and switch maintenance",
+                "price": 60.0,
+                "icon": "zap",
+                "category": "home"
+            },
+            {
+                "service_id": "service_painter",
+                "name_ar": "دهان",
+                "name_en": "Painting",
+                "description_ar": "خدمات الدهان والديكور - دهان الجدران، الأسقف، الأبواب والنوافذ",
+                "description_en": "Painting and decoration services - wall, ceiling, door and window painting",
+                "price": 70.0,
+                "icon": "paintbrush",
+                "category": "home"
+            },
+            {
+                "service_id": "service_moving",
+                "name_ar": "نقل أثاث",
+                "name_en": "Moving",
+                "description_ar": "خدمات نقل الأثاث المنزلي والمكتبي - نقل آمن واحترافي",
+                "description_en": "Home and office furniture moving services - safe and professional moving",
+                "price": 100.0,
+                "icon": "truck",
+                "category": "moving"
+            },
+            {
+                "service_id": "service_maintenance",
+                "name_ar": "صيانة عامة",
+                "name_en": "General Maintenance",
+                "description_ar": "خدمات الصيانة العامة - إصلاح الأثاث، الأبواب، النوافذ وصيانة المنزل",
+                "description_en": "General maintenance services - furniture repair, doors, windows and home maintenance",
+                "price": 45.0,
+                "icon": "settings",
+                "category": "home"
+            },
+            {
+                "service_id": "service_cleaning",
+                "name_ar": "تنظيف",
+                "name_en": "Cleaning",
+                "description_ar": "خدمات التنظيف المنزلي والمكتبي - تنظيف شامل ومتخصص",
+                "description_en": "Home and office cleaning services - comprehensive and specialized cleaning",
+                "price": 40.0,
+                "icon": "sparkles",
+                "category": "home"
+            }
+        ]
+        await db.services.insert_many(services_data)
+        logger.info("Services initialized")
 
 # Include router
 app.include_router(api_router)
 
+# CORS
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
@@ -532,71 +585,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-
 @app.on_event("shutdown")
 async def shutdown_db_client():
     client.close()
-
-@app.on_event("startup")
-async def startup_db():
-    # Initialize services if empty
-    count = await db.services.count_documents({})
-    if count == 0:
-        services = [
-            {
-                "service_id": "service_plumber",
-                "name_ar": "سباك",
-                "name_en": "Plumber",
-                "description_ar": "خدمات السباكة المتكاملة لمنزلك",
-                "description_en": "Complete plumbing services for your home",
-                "price": 50.0,
-                "icon": "wrench",
-                "category": "home"
-            },
-            {
-                "service_id": "service_electrician",
-                "name_ar": "كهربائي",
-                "name_en": "Electrician",
-                "description_ar": "خدمات الكهرباء والصيانة",
-                "description_en": "Electrical and maintenance services",
-                "price": 60.0,
-                "icon": "zap",
-                "category": "home"
-            },
-            {
-                "service_id": "service_painter",
-                "name_ar": "دهان",
-                "name_en": "Painter",
-                "description_ar": "خدمات الدهان والديكور",
-                "description_en": "Painting and decoration services",
-                "price": 80.0,
-                "icon": "paintbrush",
-                "category": "home"
-            },
-            {
-                "service_id": "service_mover",
-                "name_ar": "نقل",
-                "name_en": "Moving",
-                "description_ar": "خدمات النقل والشحن",
-                "description_en": "Moving and transportation services",
-                "price": 100.0,
-                "icon": "truck",
-                "category": "moving"
-            },
-            {
-                "service_id": "service_maintenance",
-                "name_ar": "صيانة",
-                "name_en": "Maintenance",
-                "description_ar": "خدمات الصيانة العامة",
-                "description_en": "General maintenance services",
-                "price": 40.0,
-                "icon": "settings",
-                "category": "home"
-            }
-        ]
-        await db.services.insert_many(services)
