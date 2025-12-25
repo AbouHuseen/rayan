@@ -1,0 +1,113 @@
+{
+  "identity": {
+    "name": "Munjiz (منجز)",
+    "mission": "To connect Arab homeowners with trusted, skilled professionals through a seamless, culturally attuned digital experience.",
+    "tone": "Trustworthy, Efficient, Warm, Modern, 'White Glove' Service.",
+    "aesthetic": "Organic Tech. Clean Swiss layouts mixed with warm, earthy hospitality. High readability, generous whitespace, and authentic imagery."
+  },
+  "typography": {
+    "primary_font": "IBM Plex Sans Arabic",
+    "secondary_font": "Tajawal",
+    "font_import_url": "https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@300;400;500;600;700&family=Tajawal:wght@300;400;500;700&display=swap",
+    "usage": {
+      "headings": "font-sans (IBM Plex Sans Arabic), font-bold, tracking-tight",
+      "body": "font-body (Tajawal), font-normal, leading-relaxed",
+      "ui_elements": "font-body (Tajawal), font-medium"
+    }
+  },
+  "colors": {
+    "palette_name": "Oasis Tech",
+    "mode": "light",
+    "variables": {
+      "background": "30 20% 98%",
+      "foreground": "200 50% 10%",
+      "card": "0 0% 100%",
+      "card_foreground": "200 50% 10%",
+      "popover": "0 0% 100%",
+      "popover_foreground": "200 50% 10%",
+      "primary": "176 60% 35%",
+      "primary_foreground": "0 0% 100%",
+      "secondary": "35 30% 90%",
+      "secondary_foreground": "25 40% 20%",
+      "muted": "210 20% 96%",
+      "muted_foreground": "215 20% 45%",
+      "accent": "25 90% 55%",
+      "accent_foreground": "0 0% 100%",
+      "destructive": "0 84.2% 60.2%",
+      "destructive_foreground": "0 0% 98%",
+      "border": "214 32% 91%",
+      "input": "214 32% 91%",
+      "ring": "176 60% 35%"
+    },
+    "usage_rules": {
+      "primary": "Use for main brand elements, active states, and primary icons. A deep, trustworthy Teal.",
+      "accent": "Use SPARINGLY for high-priority CTAs (Book Now, Confirm). An Electric Orange/Terracotta.",
+      "background": "A very subtle warm off-white/sand. Avoid clinical pure white #FFFFFF for main backgrounds.",
+      "text": "Use dark navy/charcoal for text, never pure black."
+    }
+  },
+  "layout": {
+    "direction": "rtl",
+    "grid_system": "Bento Grid (Asymmetric)",
+    "spacing_scale": "Generous. Use p-6, p-8, p-12. Avoid cramped p-2 or p-4 for containers.",
+    "container_width": "max-w-7xl",
+    "border_radius": "rounded-xl (12px) for cards, rounded-full for buttons.",
+    "rtl_strategy": "Use logical properties (ms-*, me-*, ps-*, pe-*) or Tailwind's start/end utilities. Ensure 'dir=rtl' is set on the html tag."
+  },
+  "components": {
+    "buttons": {
+      "style": "Pill-shaped or slightly rounded (rounded-lg).",
+      "animation": "hover:scale-105 active:scale-95 transition-transform duration-200",
+      "shadow": "shadow-lg hover:shadow-xl shadow-primary/20"
+    },
+    "cards": {
+      "style": "Flat with subtle border (border-border/60) OR soft shadow (shadow-sm). Avoid heavy drop shadows.",
+      "hover": "hover:border-primary/50 transition-colors duration-300"
+    },
+    "inputs": {
+      "style": "bg-white/50 backdrop-blur-sm border-border focus:border-primary focus:ring-primary/20 h-12"
+    }
+  },
+  "visual_enhancers": {
+    "glassmorphism": "Use heavily for sticky headers and floating action bars. bg-white/80 backdrop-blur-md border-b border-white/20.",
+    "gradients": "NO full-screen gradients. Use subtle mesh gradients in hero backgrounds only.",
+    "texture": "Add a subtle noise texture to the background to reduce digital flatness.",
+    "icons": "Lucide React (Stroke width 1.5px or 2px). Use 'heroicons' for solid UI elements."
+  },
+  "media": {
+    "image_urls": {
+      "hero_bg": "https://images.unsplash.com/photo-1649083048770-82e8ffd80431?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDQ2Mzl8MHwxfHNlYXJjaHwxfHxtb2Rlcm4lMjBicmlnaHQlMjBsaXZpbmclMjByb29tJTIwaW50ZXJpb3IlMjBkZXNpZ258ZW58MHx8fHwxNzY2NjQ4MzYzfDA&ixlib=rb-4.1.0&q=85",
+      "electrician": "https://images.unsplash.com/photo-1762330465376-b89b5584306d?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDQ2MzR8MHwxfHNlYXJjaHwxfHxwcm9mZXNzaW9uYWwlMjBlbGVjdHJpY2lhbiUyMHdvcmtpbmclMjBtb2Rlcm4lMjBob21lfGVufDB8fHx8MTc2NjY0ODM1OHww&ixlib=rb-4.1.0&q=85",
+      "painter": "https://images.unsplash.com/photo-1737305457462-57fcd66ccee4?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NTY2NzF8MHwxfHNlYXJjaHwxfHxob3VzZSUyMHBhaW50ZXIlMjBpbnRlcmlvciUyMHdhbGwlMjBtb2Rlcm58ZW58MHx8fHwxNzY2NjQ4MzYwfDA&ixlib=rb-4.1.0&q=85",
+      "plumber": "https://images.unsplash.com/photo-1635221798248-8a3452ad07cd?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDk1ODB8MHwxfHNlYXJjaHwxfHxwbHVtYmVyJTIwZml4aW5nJTIwc2luayUyMGtpdGNoZW4lMjBwcm9mZXNzaW9uYWx8ZW58MHx8fHwxNzY2NjQ4MzYyfDA&ixlib=rb-4.1.0&q=85",
+      "logo_placeholder": "https://placehold.co/200x60/1762330465376/FFFFFF?text=Munjiz"
+    },
+    "image_rules": "Images must be high-quality, well-lit, and show 'work in progress' or 'happy results'. Avoid generic handshakes."
+  },
+  "motion": {
+    "library": "framer-motion",
+    "rules": "Stagger children for lists. Smooth fade-in-up for hero elements. Hover lift for cards.",
+    "reduced_motion": "Respect prefers-reduced-motion media query."
+  },
+  "accessibility": {
+    "contrast": "Ensure 4.5:1 contrast for text. Use APCA standards.",
+    "focus_states": "Visible focus rings (ring-2 ring-primary ring-offset-2).",
+    "aria": "Use aria-label for icon-only buttons. Ensure proper heading hierarchy."
+  },
+  "instructions_to_main_agent": [
+    "1. INSTALLATION: Run 'npm install lucide-react framer-motion clsx tailwind-merge' immediately.",
+    "2. CONFIG: Update tailwind.config.js with the colors and fonts defined above. Add the font import to index.css.",
+    "3. RTL: Add 'dir=\"rtl\"' to the <html> tag in public/index.html. Ensure all layouts work in RTL (e.g., use 'ms-auto' instead of 'ml-auto').",
+    "4. COMPONENTS: Use Shadcn UI logic but override the styles to match the 'Oasis Tech' aesthetic. Do not use default Shadcn styles blindly.",
+    "5. PAGES: Build the Landing Page (Hero, Services Grid, Trust Bar), Service Detail Page, and Booking Flow.",
+    "6. MOCK DATA: Create a 'services.json' mock file to populate the grid.",
+    "7. TESTING: Add data-testid to all interactive elements."
+  ],
+  "universal_guidelines": [
+    "Avoid generic centered layouts. Use asymmetry.",
+    "Use 2-3x more spacing than typical designs.",
+    "Every interaction needs micro-animations.",
+    "Never use pure black (#000000).",
+    "Use glassmorphism for sticky headers."
+  ]
+}
